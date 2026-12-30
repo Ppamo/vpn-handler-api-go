@@ -13,6 +13,13 @@ import (
 
 func status(s *Service) domain.Connection { c, _ := s.Status(context.Background()); return c }
 
+// sleep advances the bubble's clock and lets the work due at that instant finish.
+// Without the wait, the test would run at the same time as a poll of KeepConnected.
+func sleep(d time.Duration) {
+	time.Sleep(d)
+	synctest.Wait()
+}
+
 func TestKeepConnected(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, vpn := newService()
@@ -25,7 +32,7 @@ func TestKeepConnected(t *testing.T) {
 		}
 
 		vpn.Fail()
-		time.Sleep(2 * keepPoll)
+		sleep(2 * keepPoll)
 		if c := status(s); c.Country != "de" || c.Server == first.Server {
 			t.Errorf("must use another server of the same country: %+v", c)
 		}
@@ -34,7 +41,7 @@ func TestKeepConnected(t *testing.T) {
 			t.Fatal(err)
 		}
 		vpn.Fail()
-		time.Sleep(2 * keepPoll)
+		sleep(2 * keepPoll)
 		if c := status(s); c.Server != "jp1.nordvpn.com" {
 			t.Errorf("must follow the requested country, even with a single server: %+v", c)
 		}
@@ -42,7 +49,7 @@ func TestKeepConnected(t *testing.T) {
 		if err := s.Disconnect(); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Hour)
+		sleep(time.Hour)
 		if c := status(s); c.Status != domain.StatusDisconnected {
 			t.Errorf("an explicit disconnect must last: %+v", c)
 		}
@@ -50,7 +57,7 @@ func TestKeepConnected(t *testing.T) {
 			t.Fatal(err)
 		}
 		vpn.Fail()
-		time.Sleep(2 * keepPoll)
+		sleep(2 * keepPoll)
 		if c := status(s); c.Country != "nl" || c.Status != domain.StatusConnected {
 			t.Errorf("a new connection must be kept again: %+v", c)
 		}
@@ -83,11 +90,11 @@ func TestCallersInterruptAutomaticAttempts(t *testing.T) {
 
 		vpn.Release = make(chan struct{})
 		vpn.Fail()
-		time.Sleep(2 * keepPoll)
+		sleep(2 * keepPoll)
 		if err := s.Disconnect(); err != nil {
 			t.Error(err)
 		}
-		time.Sleep(time.Hour)
+		sleep(time.Hour)
 		if c := status(s); c.Status != domain.StatusDisconnected {
 			t.Errorf("got %+v", c)
 		}
@@ -100,7 +107,7 @@ func TestKeepConnectedBacksOff(t *testing.T) {
 		s, vpn := newService()
 		vpn.ConnectErr = domain.ErrTimeout
 		go s.KeepConnected("de")
-		time.Sleep(10 * time.Minute)
+		sleep(10 * time.Minute)
 		if n := len(vpn.Connects); n < 15 || n > 30 {
 			t.Errorf("%d attempts in ten minutes", n)
 		}
