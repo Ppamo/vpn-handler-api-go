@@ -1,0 +1,16 @@
+{
+  "listen": "127.0.0.1:8080",
+  "openvpn_binary": "/usr/sbin/openvpn",
+  "servers_directory": "/etc/nordvpn/servers",
+  "credentials_file": "/etc/nordvpn/credentials",
+  "token_file": "/etc/nordvpn/api.token",
+  "runtime_directory": "/run/nordvpn-api",
+  "interface": "tun0",
+  "connection_timeout_seconds": 60,
+  "shutdown_timeout_seconds": 10,
+  "allowed_countries": [],
+  "excluded_countries": [],
+  "verify_public_ip": true,
+  "public_ip_endpoint": "https://api.ipify.org",
+  "log_level": "info"
+}
