@@ -42,6 +42,11 @@ func TestInvalidConfig(t *testing.T) {
 		`{"connection_timeout_seconds":0}`, `{"shutdown_timeout_seconds":-1}`, `{"interface":"eth0"}`,
 		`{"interface":"tun0; rm"}`, `{"openvpn_binary":"openvpn"}`, `{"allowed_countries":["deu"]}`,
 		`{"public_ip_endpoint":"http://api.ipify.org"}`, `{"log_level":"trace"}`, `{"unknown":1}`, `{} {}`, ``,
+		`{"vpn_type":"ipsec"}`, `{"vpn_type":"wireguard"}`, `{"interface":"wg0"}`,
+		`{"vpn_type":"wireguard","interface":"wg0","wireguard_address":"10.5.0.2"}`,
+		`{"vpn_type":"wireguard","interface":"wg0","wireguard_dns":"dns.example"}`,
+		`{"vpn_type":"wireguard","interface":"wg0","tunnel_down_command":["pkill"]}`,
+		`{"tunnel_down_command":["/bin/true"]}`, `{"auto_connect_country":"chile"}`,
 	} {
 		path := filepath.Join(t.TempDir(), "api.json")
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
@@ -50,6 +55,24 @@ func TestInvalidConfig(t *testing.T) {
 		if _, err := loadConfig(path); err == nil {
 			t.Errorf("accepted %s", content)
 		}
+	}
+}
+
+func TestExampleWireGuardConfig(t *testing.T) {
+	data, err := os.ReadFile("../../configs/api.wireguard.example.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "api.json")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.VPNType != vpnWireGuard || cfg.dns.String() != "103.86.96.100" || cfg.AutoConnectCountry != "" {
+		t.Errorf("got %+v", cfg)
 	}
 }
 

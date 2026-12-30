@@ -25,11 +25,19 @@ type Service struct {
 
 	mu       sync.Mutex
 	rotation rotation
+	keep     keep
 }
 
 // rotation remembers where the last rotation came from. It only applies while
 // the server it led to is the connected one.
 type rotation struct{ fromCountry, toServer string }
+
+// keep is what KeepConnected maintains. An empty country means no tunnel.
+type keep struct {
+	enabled             bool
+	country, lastServer string
+	abort               context.CancelFunc // set during an automatic attempt
+}
 
 // NewService wires the use cases to their ports.
 func NewService(vpn ports.VPN, inventory ports.Inventory, policy ports.RotationPolicy) *Service {
@@ -37,14 +45,24 @@ func NewService(vpn ports.VPN, inventory ports.Inventory, policy ports.RotationP
 	return &Service{vpn: vpn, inventory: inventory, policy: policy, base: base, cancel: cancel}
 }
 
-// begin claims the mutation slot or fails immediately.
+// begin claims the mutation slot or fails immediately. An automatic attempt of
+// KeepConnected gives way to the caller; only its cleanup is waited for.
 func (s *Service) begin() error {
 	if s.base.Err() != nil {
 		return domain.ErrShuttingDown
 	}
-	if !s.mutation.TryLock() {
+	if s.mutation.TryLock() {
+		return nil
+	}
+	s.mu.Lock()
+	abort := s.keep.abort
+	s.keep.abort = nil // a second caller must not wait as well
+	s.mu.Unlock()
+	if abort == nil {
 		return domain.ErrBusy
 	}
+	abort()
+	s.mutation.Lock()
 	return nil
 }
 
@@ -85,7 +103,7 @@ func (s *Service) ConnectCountry(country string) (domain.Connection, error) {
 	if err != nil {
 		return domain.Connection{}, err
 	}
-	return s.replace(server, "")
+	return s.replace(s.base, server, "")
 }
 
 // ConnectServer connects to one exact inventory entry.
@@ -99,7 +117,7 @@ func (s *Service) ConnectServer(name string) (domain.Connection, error) {
 	if err != nil {
 		return domain.Connection{}, err
 	}
-	return s.replace(server, "")
+	return s.replace(s.base, server, "")
 }
 
 // Rotate moves to a different country, or to any when disconnected.
@@ -125,7 +143,7 @@ func (s *Service) Rotate(filters domain.RotationFilters) (domain.Connection, err
 	if current.Status == domain.StatusConnected {
 		previous = current.Country
 	}
-	return s.replace(server, previous)
+	return s.replace(s.base, server, previous)
 }
 
 // Reconnect moves to another server in the current country.
@@ -146,12 +164,7 @@ func (s *Service) Reconnect() (domain.Connection, error) {
 	if err != nil {
 		return domain.Connection{}, err
 	}
-	others := make([]domain.Server, 0, len(servers))
-	for _, candidate := range servers {
-		if candidate.Name != current.Server {
-			others = append(others, candidate)
-		}
-	}
+	others := without(servers, current.Server)
 	if len(others) == 0 {
 		return domain.Connection{}, domain.ErrNoAlternativeServer
 	}
@@ -159,7 +172,7 @@ func (s *Service) Reconnect() (domain.Connection, error) {
 	if err != nil {
 		return domain.Connection{}, err
 	}
-	return s.replace(server, "")
+	return s.replace(s.base, server, "")
 }
 
 // Disconnect stops the managed tunnel.
@@ -168,6 +181,9 @@ func (s *Service) Disconnect() error {
 		return err
 	}
 	defer s.mutation.Unlock()
+	s.mu.Lock()
+	s.keep.country = ""
+	s.mu.Unlock()
 	return s.vpn.Disconnect(s.base)
 }
 
@@ -182,15 +198,23 @@ func (s *Service) Shutdown() error {
 
 // replace must be called with the mutation slot held. Nothing before
 // vpn.Connect may disturb the current tunnel.
-func (s *Service) replace(server domain.Server, previousCountry string) (domain.Connection, error) {
-	if err := s.vpn.Validate(s.base, server); err != nil {
+func (s *Service) replace(ctx context.Context, server domain.Server, previousCountry string) (domain.Connection, error) {
+	if err := s.vpn.Validate(ctx, server); err != nil {
 		return domain.Connection{}, err
 	}
 	s.mu.Lock()
+	if ctx.Err() != nil {
+		// A caller took over: do not overwrite what it is about to ask for.
+		s.mu.Unlock()
+		return domain.Connection{}, domain.ErrBusy
+	}
 	s.rotation = rotation{fromCountry: previousCountry, toServer: server.Name}
+	if s.keep.enabled {
+		s.keep.country, s.keep.lastServer = server.Country, server.Name
+	}
 	s.mu.Unlock()
 
-	if err := s.vpn.Connect(s.base, server); err != nil {
+	if err := s.vpn.Connect(ctx, server); err != nil {
 		return domain.Connection{}, err
 	}
 	conn, err := s.Status(s.base)
@@ -202,4 +226,15 @@ func (s *Service) replace(server domain.Server, previousCountry string) (domain.
 		return domain.Connection{}, domain.ErrConnectionFailed
 	}
 	return conn, nil
+}
+
+// without returns the servers whose name differs from name.
+func without(servers []domain.Server, name string) []domain.Server {
+	others := make([]domain.Server, 0, len(servers))
+	for _, candidate := range servers {
+		if candidate.Name != name {
+			others = append(others, candidate)
+		}
+	}
+	return others
 }

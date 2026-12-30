@@ -7,8 +7,3 @@ import "syscall"
 func childAttributes() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGTERM}
 }
-
-// bindToDevice restricts a socket to one network interface.
-func bindToDevice(fd uintptr, name string) error {
-	return syscall.BindToDevice(int(fd), name)
-}

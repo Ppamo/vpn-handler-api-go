@@ -18,6 +18,8 @@ import (
 
 type config struct {
 	Listen                   string   `json:"listen"`
+	AllowNonLoopback         bool     `json:"allow_non_loopback"`
+	VPNType                  string   `json:"vpn_type"`
 	OpenVPNBinary            string   `json:"openvpn_binary"`
 	ServersDirectory         string   `json:"servers_directory"`
 	CredentialsFile          string   `json:"credentials_file"`
@@ -31,15 +33,29 @@ type config struct {
 	VerifyPublicIP           bool     `json:"verify_public_ip"`
 	PublicIPEndpoint         string   `json:"public_ip_endpoint"`
 	LogLevel                 string   `json:"log_level"`
+	AutoConnectCountry       string   `json:"auto_connect_country"`
+
+	WireGuardServersFile    string   `json:"wireguard_servers_file"`
+	WireGuardPrivateKeyFile string   `json:"wireguard_private_key_file"`
+	WireGuardAddress        string   `json:"wireguard_address"`
+	WireGuardDNS            string   `json:"wireguard_dns"`
+	TunnelDownCommand       []string `json:"tunnel_down_command"`
 
 	restrictions domain.RotationFilters
 	logLevel     slog.Level
+	dns          netip.Addr
 }
+
+const (
+	vpnOpenVPN   = "openvpn"
+	vpnWireGuard = "wireguard"
+)
 
 // defaultConfig supplies every setting that the file omits.
 func defaultConfig() config {
 	return config{
 		Listen:                   "127.0.0.1:8080",
+		VPNType:                  vpnOpenVPN,
 		OpenVPNBinary:            "/usr/sbin/openvpn",
 		ServersDirectory:         "/etc/nordvpn/servers",
 		CredentialsFile:          "/etc/nordvpn/credentials",
@@ -51,12 +67,20 @@ func defaultConfig() config {
 		VerifyPublicIP:           true,
 		PublicIPEndpoint:         "https://api.ipify.org",
 		LogLevel:                 "info",
+		WireGuardServersFile:     "/etc/nordvpn/wireguard-servers.txt",
+		WireGuardPrivateKeyFile:  "/etc/nordvpn/wireguard.key",
+		WireGuardAddress:         "10.5.0.2/32",
+		WireGuardDNS:             "103.86.96.100",
 	}
 }
 
 const maxTimeoutSeconds = 3600
 
-var interfaceName = regexp.MustCompile(`^tun[0-9]{1,3}$`)
+// interfaceNames has the accepted interface names of each VPN type.
+var interfaceNames = map[string]*regexp.Regexp{
+	vpnOpenVPN:   regexp.MustCompile(`^tun[0-9]{1,3}$`),
+	vpnWireGuard: regexp.MustCompile(`^wg[0-9]{1,3}$`),
+}
 
 func loadConfig(path string) (config, error) {
 	data, err := filesystem.ReadTrusted(path)
@@ -80,22 +104,46 @@ func loadConfig(path string) (config, error) {
 
 func (c *config) validate() error {
 	listen, err := netip.ParseAddrPort(c.Listen)
-	if err != nil || !listen.Addr().IsLoopback() {
+	if err != nil || !listen.Addr().IsLoopback() && !c.AllowNonLoopback {
 		return fmt.Errorf("listen must be a loopback IP address and port, got %q", c.Listen)
 	}
-	for _, p := range []struct{ name, value string }{
-		{"openvpn_binary", c.OpenVPNBinary},
-		{"servers_directory", c.ServersDirectory},
-		{"credentials_file", c.CredentialsFile},
-		{"token_file", c.TokenFile},
-		{"runtime_directory", c.RuntimeDirectory},
-	} {
+	names, ok := interfaceNames[c.VPNType]
+	if !ok {
+		return fmt.Errorf("vpn_type must be %s or %s, got %q", vpnOpenVPN, vpnWireGuard, c.VPNType)
+	}
+	if !names.MatchString(c.Interface) {
+		return fmt.Errorf("interface %q does not fit vpn_type %s: use a name like tun0 or wg0", c.Interface, c.VPNType)
+	}
+	type setting struct{ name, value string }
+	paths := []setting{{"token_file", c.TokenFile}}
+	if c.VPNType == vpnWireGuard {
+		paths = append(paths, setting{"wireguard_servers_file", c.WireGuardServersFile},
+			setting{"wireguard_private_key_file", c.WireGuardPrivateKeyFile})
+		if len(c.TunnelDownCommand) > 0 {
+			paths = append(paths, setting{"tunnel_down_command", c.TunnelDownCommand[0]})
+		}
+		if address, err := netip.ParsePrefix(c.WireGuardAddress); err != nil || !address.Addr().Is4() {
+			return fmt.Errorf("wireguard_address must be an IPv4 address in CIDR notation, got %q", c.WireGuardAddress)
+		}
+		if c.dns, err = netip.ParseAddr(c.WireGuardDNS); err != nil || !c.dns.Is4() {
+			return fmt.Errorf("wireguard_dns must be an IPv4 address, got %q", c.WireGuardDNS)
+		}
+	} else {
+		paths = append(paths, setting{"openvpn_binary", c.OpenVPNBinary}, setting{"servers_directory", c.ServersDirectory},
+			setting{"credentials_file", c.CredentialsFile}, setting{"runtime_directory", c.RuntimeDirectory})
+		if len(c.TunnelDownCommand) > 0 {
+			return fmt.Errorf("tunnel_down_command requires vpn_type %s", vpnWireGuard)
+		}
+	}
+	for _, p := range paths {
 		if !filepath.IsAbs(p.value) {
 			return fmt.Errorf("%s must be an absolute path, got %q", p.name, p.value)
 		}
 	}
-	if !interfaceName.MatchString(c.Interface) {
-		return fmt.Errorf("interface must look like tun0, got %q", c.Interface)
+	if c.AutoConnectCountry != "" {
+		if c.AutoConnectCountry, err = domain.NormalizeCountry(c.AutoConnectCountry); err != nil {
+			return fmt.Errorf("auto_connect_country: %w", err)
+		}
 	}
 	for _, t := range []struct {
 		name  string

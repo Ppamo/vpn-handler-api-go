@@ -1,0 +1,17 @@
+{
+  "listen": "127.0.0.1:8080",
+  "vpn_type": "wireguard",
+  "wireguard_servers_file": "/etc/nordvpn/wireguard-servers.txt",
+  "wireguard_private_key_file": "/etc/nordvpn/wireguard.key",
+  "wireguard_address": "10.5.0.2/32",
+  "wireguard_dns": "103.86.96.100",
+  "token_file": "/etc/nordvpn/api.token",
+  "interface": "wg0",
+  "connection_timeout_seconds": 20,
+  "allowed_countries": [],
+  "excluded_countries": [],
+  "auto_connect_country": "",
+  "verify_public_ip": true,
+  "public_ip_endpoint": "https://api.ipify.org",
+  "log_level": "info"
+}

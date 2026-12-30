@@ -1,9 +1,12 @@
 # NordVPN on-demand rotation API
 
-A small Go program that controls one OpenVPN client on a Raspberry Pi Zero v1
-through an authenticated, loopback-only HTTP API. The caller decides when to
-connect, change country, change server or disconnect. Nothing happens on its own:
-the program starts disconnected and never rotates or fails over automatically.
+A small Go program that controls one NordVPN tunnel through an authenticated HTTP
+API. The caller decides when to connect, change country, change server or
+disconnect. By default nothing happens on its own: the program starts disconnected
+and never rotates or fails over automatically.
+
+It drives either an OpenVPN client, as on a Raspberry Pi Zero v1, or a
+[WireGuard](#wireguard) interface, as in a container next to a proxy.
 
 It uses only the Go standard library and keeps its state in memory.
 
@@ -13,7 +16,7 @@ traffic can leave through the default route.
 
 ## Build and test
 
-Requires Go 1.24 or newer.
+Requires Go 1.25 or newer.
 
 ```bash
 make check      # vet and tests with the race detector
@@ -61,11 +64,14 @@ values shown there. Unknown settings are rejected.
 | Setting | Notes |
 |---|---|
 | `listen` | Loopback IP address and port |
+| `allow_non_loopback` | Accepts other `listen` addresses. The API has no TLS, so use it only where something else restricts access, such as a container's port mapping |
+| `vpn_type` | `openvpn` (default) or `wireguard` |
 | `openvpn_binary`, `servers_directory`, `credentials_file`, `token_file`, `runtime_directory` | Absolute paths |
-| `interface` | `tun` followed by a number |
+| `interface` | `tun` or, for WireGuard, `wg` followed by a number |
 | `connection_timeout_seconds` | Launch and verification of one attempt, after the old tunnel stopped |
 | `shutdown_timeout_seconds` | Grace period between SIGTERM and SIGKILL |
 | `allowed_countries`, `excluded_countries` | Two-letter codes. Empty allows all. Exclusions win |
+| `auto_connect_country` | Empty (default) disables it. See [Automatic connection](#automatic-connection) |
 | `verify_public_ip`, `public_ip_endpoint` | Sends one HTTPS request (up to three on failure) to an external provider per connection |
 | `log_level` | `debug` adds OpenVPN output and requests; `info`, `warn`, `error` |
 
@@ -76,6 +82,31 @@ them.
 
 Profile names look like `de1234.nordvpn.com.udp.ovpn`; the first two letters are the
 country code. TCP profiles are ignored.
+
+### WireGuard
+
+See [configs/api.wireguard.example.json](configs/api.wireguard.example.json). This
+mode needs root, the kernel's WireGuard support and the `ip` and `wg` tools. The
+OpenVPN settings are ignored.
+
+| Setting | Notes |
+|---|---|
+| `wireguard_servers_file` | One server per line: name, IPv4 address, public key |
+| `wireguard_private_key_file` | The account's WireGuard key, unreadable to others |
+| `wireguard_address`, `wireguard_dns` | Tunnel address, and the DNS server used through the tunnel for checks |
+| `tunnel_down_command` | Program and arguments to run when a tunnel in use goes away, for example to restart a proxy so that its clients do not wait on dead connections |
+
+A WireGuard server cannot hang up, so the tunnel is checked every 10 seconds with a
+DNS request. After three failures in a row it is removed and the status becomes
+`failed`. There is no child process, so the responses have no `pid`.
+
+### Automatic connection
+
+With `auto_connect_country` set, the program connects to that country at startup and
+replaces a failed tunnel with another server of the same country, waiting up to 30
+seconds between attempts. A connection change through the API moves it to the new
+country, even if that change failed. An explicit disconnect lasts until the next
+connection change or restart. API requests interrupt automatic attempts.
 
 ## API
 
@@ -140,6 +171,8 @@ curl -sS -X POST -H "Authorization: Bearer $TOKEN" -d '{"exclude":["us"]}' http:
 | `internal/ports` | VPN, inventory and policy interfaces |
 | `internal/adapters/http` | Routing, authentication, validation, error mapping |
 | `internal/adapters/openvpn` | Child lifecycle and tunnel verification |
+| `internal/adapters/wireguard` | Server list, interface lifecycle and tunnel checks |
+| `internal/adapters/network` | Interface, route, DNS and public IP checks |
 | `internal/adapters/filesystem` | Trusted files and the profile inventory |
 | `internal/testsupport` | Fakes for tests |
 

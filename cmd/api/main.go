@@ -1,4 +1,4 @@
-// Command api controls one NordVPN OpenVPN tunnel through a loopback HTTP API.
+// Command api controls one NordVPN tunnel through an authenticated HTTP API.
 package main
 
 import (
@@ -19,9 +19,15 @@ import (
 
 	"github.com/Ppamo/vpn-handler-api-go/internal/adapters/filesystem"
 	httpapi "github.com/Ppamo/vpn-handler-api-go/internal/adapters/http"
+	"github.com/Ppamo/vpn-handler-api-go/internal/adapters/network"
 	"github.com/Ppamo/vpn-handler-api-go/internal/adapters/openvpn"
+	"github.com/Ppamo/vpn-handler-api-go/internal/adapters/wireguard"
 	"github.com/Ppamo/vpn-handler-api-go/internal/application"
+	"github.com/Ppamo/vpn-handler-api-go/internal/ports"
 )
+
+// tunnelCheckInterval separates the checks of a connected WireGuard tunnel.
+const tunnelCheckInterval = 10 * time.Second
 
 func main() {
 	configPath := flag.String("config", "/etc/nordvpn/api.json", "path to the JSON configuration file")
@@ -50,28 +56,16 @@ func run(ctx context.Context, configPath string, logOutput io.Writer, ready func
 	}
 	log := slog.New(slog.NewTextHandler(logOutput, &slog.HandlerOptions{Level: cfg.logLevel}))
 	if os.Geteuid() != 0 {
-		log.Warn("not running as root: OpenVPN will probably fail to create the tunnel")
+		log.Warn("not running as root: creating the tunnel will probably fail")
 	}
 
 	token, err := filesystem.ReadToken(cfg.TokenFile)
 	if err != nil {
 		return fmt.Errorf("token: %w", err)
 	}
-	if err := filesystem.CheckCredentials(cfg.CredentialsFile); err != nil {
-		return fmt.Errorf("credentials: %w", err)
-	}
-	if err := checkBinary(cfg.OpenVPNBinary); err != nil {
-		return fmt.Errorf("openvpn_binary: %w", err)
-	}
-	inventory, err := filesystem.LoadInventory(cfg.ServersDirectory, cfg.restrictions, log)
-	if err != nil {
-		return fmt.Errorf("servers_directory: %w", err)
-	}
-	network := openvpn.SystemNetwork{}
-	switch exists, err := network.InterfaceExists(cfg.Interface); {
-	case err != nil:
+	if exists, err := (network.System{}).InterfaceExists(cfg.Interface); err != nil {
 		return fmt.Errorf("list network interfaces: %w", err)
-	case exists:
+	} else if exists {
 		return fmt.Errorf("interface %s already exists: another controller manages it", cfg.Interface)
 	}
 
@@ -81,32 +75,21 @@ func run(ctx context.Context, configPath string, logOutput io.Writer, ready func
 		return err
 	}
 	defer listener.Close()
-	removeRuntime, err := prepareRuntimeDirectory(cfg.RuntimeDirectory)
+	newVPN := newOpenVPN
+	if cfg.VPNType == vpnWireGuard {
+		newVPN = newWireGuard
+	}
+	vpn, inventory, cleanUp, err := newVPN(cfg, log)
 	if err != nil {
-		return fmt.Errorf("runtime_directory: %w", err)
+		return err
 	}
-	defer removeRuntime()
-	pidFile := filepath.Join(cfg.RuntimeDirectory, "openvpn.pid")
-	if err := os.Remove(pidFile); err == nil {
-		log.Warn("removed a stale PID file; the previous run did not shut down cleanly", "path", pidFile)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("runtime_directory: %w", err)
+	defer cleanUp()
+	if cfg.AutoConnectCountry != "" {
+		if _, err := inventory.Servers(cfg.AutoConnectCountry); err != nil {
+			return fmt.Errorf("auto_connect_country %q has no eligible servers", cfg.AutoConnectCountry)
+		}
 	}
-
-	connectionTimeout := time.Duration(cfg.ConnectionTimeoutSeconds) * time.Second
-	shutdownTimeout := time.Duration(cfg.ShutdownTimeoutSeconds) * time.Second
-	vpnConfig := openvpn.Config{
-		Binary:            cfg.OpenVPNBinary,
-		CredentialsFile:   cfg.CredentialsFile,
-		PIDFile:           pidFile,
-		Interface:         cfg.Interface,
-		ConnectionTimeout: connectionTimeout,
-		ShutdownTimeout:   shutdownTimeout,
-	}
-	if cfg.VerifyPublicIP {
-		vpnConfig.PublicIPEndpoint = cfg.PublicIPEndpoint
-	}
-	service := application.NewService(openvpn.New(vpnConfig, network, log), inventory, application.UniformPolicy{})
+	service := application.NewService(vpn, inventory, application.UniformPolicy{})
 	// Runs on every exit path, before the runtime directory is removed.
 	defer func() {
 		if stopErr := service.Shutdown(); stopErr != nil {
@@ -120,7 +103,7 @@ func run(ctx context.Context, configPath string, logOutput io.Writer, ready func
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		// Must outlast the slowest mutation: stop the old child, connect, clean up.
-		WriteTimeout:   connectionTimeout + 4*shutdownTimeout + 30*time.Second,
+		WriteTimeout:   cfg.connectionTimeout() + 4*cfg.shutdownTimeout() + 30*time.Second,
 		IdleTimeout:    time.Minute,
 		MaxHeaderBytes: 16 << 10,
 		ErrorLog:       slog.NewLogLogger(log.Handler(), slog.LevelDebug),
@@ -133,8 +116,12 @@ func run(ctx context.Context, configPath string, logOutput io.Writer, ready func
 	if len(servers) == 0 {
 		log.Warn("the configured country restrictions leave no eligible servers")
 	}
-	log.Info("listening, tunnel disconnected", "address", listener.Addr().String(),
-		"countries", len(countries), "servers", len(servers))
+	log.Info("listening", "address", listener.Addr().String(),
+		"countries", len(countries), "servers", len(servers),
+		"vpn_type", cfg.VPNType, "auto_connect_country", cfg.AutoConnectCountry)
+	if cfg.AutoConnectCountry != "" {
+		go service.KeepConnected(cfg.AutoConnectCountry)
+	}
 	if ready != nil {
 		ready(listener.Addr())
 	}
@@ -152,6 +139,84 @@ func run(ctx context.Context, configPath string, logOutput io.Writer, ready func
 		server.Close()
 	}
 	return stopErr
+}
+
+func (c config) connectionTimeout() time.Duration {
+	return time.Duration(c.ConnectionTimeoutSeconds) * time.Second
+}
+
+func (c config) shutdownTimeout() time.Duration {
+	return time.Duration(c.ShutdownTimeoutSeconds) * time.Second
+}
+
+// publicIPEndpoint is empty when verification is disabled.
+func (c config) publicIPEndpoint() string {
+	if !c.VerifyPublicIP {
+		return ""
+	}
+	return c.PublicIPEndpoint
+}
+
+// newOpenVPN checks the OpenVPN settings and wires its adapters. The returned
+// function removes the temporary files.
+func newOpenVPN(cfg config, log *slog.Logger) (ports.VPN, ports.Inventory, func(), error) {
+	fail := func(setting string, err error) (ports.VPN, ports.Inventory, func(), error) {
+		return nil, nil, nil, fmt.Errorf("%s: %w", setting, err)
+	}
+	if err := filesystem.CheckCredentials(cfg.CredentialsFile); err != nil {
+		return fail("credentials", err)
+	}
+	if err := checkBinary(cfg.OpenVPNBinary); err != nil {
+		return fail("openvpn_binary", err)
+	}
+	inventory, err := filesystem.LoadInventory(cfg.ServersDirectory, cfg.restrictions, log)
+	if err != nil {
+		return fail("servers_directory", err)
+	}
+	removeRuntime, err := prepareRuntimeDirectory(cfg.RuntimeDirectory)
+	if err != nil {
+		return fail("runtime_directory", err)
+	}
+	pidFile := filepath.Join(cfg.RuntimeDirectory, "openvpn.pid")
+	if err := os.Remove(pidFile); err == nil {
+		log.Warn("removed a stale PID file; the previous run did not shut down cleanly", "path", pidFile)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		removeRuntime()
+		return fail("runtime_directory", err)
+	}
+	return openvpn.New(openvpn.Config{
+		Binary:            cfg.OpenVPNBinary,
+		CredentialsFile:   cfg.CredentialsFile,
+		PIDFile:           pidFile,
+		Interface:         cfg.Interface,
+		ConnectionTimeout: cfg.connectionTimeout(),
+		ShutdownTimeout:   cfg.shutdownTimeout(),
+		PublicIPEndpoint:  cfg.publicIPEndpoint(),
+	}, network.System{}, log), inventory, removeRuntime, nil
+}
+
+// newWireGuard checks the WireGuard settings and wires its adapters.
+func newWireGuard(cfg config, log *slog.Logger) (ports.VPN, ports.Inventory, func(), error) {
+	if _, err := filesystem.ReadSecret(cfg.WireGuardPrivateKeyFile); err != nil {
+		return nil, nil, nil, fmt.Errorf("wireguard_private_key_file: %w", err)
+	}
+	inventory, err := wireguard.LoadInventory(cfg.WireGuardServersFile, cfg.restrictions, log)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("wireguard_servers_file: %w", err)
+	}
+	tunnel := &wireguard.SystemTunnel{
+		Interface:      cfg.Interface,
+		Address:        cfg.WireGuardAddress,
+		PrivateKeyFile: cfg.WireGuardPrivateKeyFile,
+	}
+	return wireguard.New(wireguard.Config{
+		Interface:         cfg.Interface,
+		PrivateKeyFile:    cfg.WireGuardPrivateKeyFile,
+		ConnectionTimeout: cfg.connectionTimeout(),
+		CheckInterval:     tunnelCheckInterval,
+		PublicIPEndpoint:  cfg.publicIPEndpoint(),
+		DownCommand:       cfg.TunnelDownCommand,
+	}, inventory, tunnel, network.System{DNS: cfg.dns}, log), inventory, func() {}, nil
 }
 
 func checkBinary(path string) error {

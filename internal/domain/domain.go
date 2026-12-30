@@ -20,11 +20,11 @@ const (
 	StatusFailed        Status = "failed"
 )
 
-// Server is one trusted OpenVPN profile.
+// Server is one trusted inventory entry.
 type Server struct {
 	Country string
 	Name    string
-	// Profile is the local profile path. It must never leave the process.
+	// Profile is the local OpenVPN profile path, if any. It must never leave the process.
 	Profile string
 }
 
@@ -107,6 +107,6 @@ var (
 	ErrBusy                 = errors.New("Another connection change is in progress.")
 	ErrShuttingDown         = errors.New("The controller is shutting down.")
 	ErrInvalidProfile       = errors.New("The selected server cannot be used; the current connection was not changed.")
-	ErrConnectionFailed     = errors.New("OpenVPN or tunnel verification failed.")
+	ErrConnectionFailed     = errors.New("The VPN tunnel or its verification failed.")
 	ErrTimeout              = errors.New("The connection deadline expired.")
 )

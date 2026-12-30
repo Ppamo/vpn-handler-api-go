@@ -29,6 +29,9 @@ func (v *VPN) set(c domain.Connection) {
 	v.conn = c
 }
 
+// Fail simulates a tunnel that dies by itself.
+func (v *VPN) Fail() { v.set(domain.Connection{Status: domain.StatusFailed}) }
+
 // Validate implements ports.VPN.
 func (v *VPN) Validate(context.Context, domain.Server) error { return v.ValidateErr }
 

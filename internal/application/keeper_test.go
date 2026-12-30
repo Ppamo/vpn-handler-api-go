@@ -1,0 +1,126 @@
+package application
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/Ppamo/vpn-handler-api-go/internal/domain"
+	"github.com/Ppamo/vpn-handler-api-go/internal/testsupport"
+)
+
+func status(s *Service) domain.Connection { c, _ := s.Status(context.Background()); return c }
+
+func TestKeepConnected(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, vpn := newService()
+		go s.KeepConnected("de")
+		defer s.Shutdown()
+		synctest.Wait()
+		first := status(s)
+		if first.Status != domain.StatusConnected || first.Country != "de" {
+			t.Fatalf("no automatic connection: %+v", first)
+		}
+
+		vpn.Fail()
+		time.Sleep(2 * keepPoll)
+		if c := status(s); c.Country != "de" || c.Server == first.Server {
+			t.Errorf("must use another server of the same country: %+v", c)
+		}
+
+		if _, err := s.ConnectCountry("jp"); err != nil {
+			t.Fatal(err)
+		}
+		vpn.Fail()
+		time.Sleep(2 * keepPoll)
+		if c := status(s); c.Server != "jp1.nordvpn.com" {
+			t.Errorf("must follow the requested country, even with a single server: %+v", c)
+		}
+
+		if err := s.Disconnect(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour)
+		if c := status(s); c.Status != domain.StatusDisconnected {
+			t.Errorf("an explicit disconnect must last: %+v", c)
+		}
+		if _, err := s.ConnectCountry("nl"); err != nil {
+			t.Fatal(err)
+		}
+		vpn.Fail()
+		time.Sleep(2 * keepPoll)
+		if c := status(s); c.Country != "nl" || c.Status != domain.StatusConnected {
+			t.Errorf("a new connection must be kept again: %+v", c)
+		}
+	})
+}
+
+func TestCallersInterruptAutomaticAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, vpn := newService()
+		vpn.Entered, vpn.Release = make(chan struct{}, 9), make(chan struct{})
+		go s.KeepConnected("de")
+		synctest.Wait()
+		if c := status(s); c.Status != domain.StatusConnecting {
+			t.Fatalf("the automatic attempt is not running: %+v", c)
+		}
+
+		done := make(chan error, 1)
+		go func() { _, err := s.ConnectCountry("jp"); done <- err }()
+		synctest.Wait()
+		if c := status(s); c.Country != "jp" {
+			t.Errorf("the caller did not take over: %+v", c)
+		}
+		if err := s.Disconnect(); !errors.Is(err, domain.ErrBusy) {
+			t.Errorf("a caller's own change must not be interrupted: %v", err)
+		}
+		close(vpn.Release)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+
+		vpn.Release = make(chan struct{})
+		vpn.Fail()
+		time.Sleep(2 * keepPoll)
+		if err := s.Disconnect(); err != nil {
+			t.Error(err)
+		}
+		time.Sleep(time.Hour)
+		if c := status(s); c.Status != domain.StatusDisconnected {
+			t.Errorf("got %+v", c)
+		}
+		s.Shutdown()
+	})
+}
+
+func TestKeepConnectedBacksOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, vpn := newService()
+		vpn.ConnectErr = domain.ErrTimeout
+		go s.KeepConnected("de")
+		time.Sleep(10 * time.Minute)
+		if n := len(vpn.Connects); n < 15 || n > 30 {
+			t.Errorf("%d attempts in ten minutes", n)
+		}
+		if err := s.Shutdown(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestNothingReconnectsByDefault(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		vpn := &testsupport.VPN{}
+		s := NewService(vpn, testsupport.Servers, UniformPolicy{})
+		if _, err := s.ConnectCountry("de"); err != nil {
+			t.Fatal(err)
+		}
+		vpn.Fail()
+		time.Sleep(time.Hour)
+		if len(vpn.Connects) != 1 || status(s).Status != domain.StatusFailed {
+			t.Errorf("reconnected by itself: %v", vpn.Connects)
+		}
+	})
+}

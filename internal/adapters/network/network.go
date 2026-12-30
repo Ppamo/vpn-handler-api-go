@@ -1,4 +1,6 @@
-package openvpn
+// Package network inspects interfaces and routes, and sends the requests that
+// verify a tunnel.
+package network
 
 import (
 	"context"
@@ -12,23 +14,15 @@ import (
 	"time"
 )
 
-// Network inspects the host's network state.
-type Network interface {
-	// InterfaceExists reports whether the named interface is present.
-	InterfaceExists(name string) (bool, error)
-	// Address returns the IPv4 address of an interface that is up.
-	Address(name string) (netip.Addr, bool)
-	// RoutesFrom reports whether outbound traffic would leave from addr.
-	RoutesFrom(addr netip.Addr) bool
-	// PublicIP asks endpoint for the public address seen through an interface.
-	PublicIP(ctx context.Context, name string, addr netip.Addr, endpoint string) (netip.Addr, error)
+// System inspects and uses the host's real network.
+type System struct {
+	// DNS, when valid, resolves names through the tunnel instead of the system's
+	// DNS settings.
+	DNS netip.Addr
 }
 
-// SystemNetwork is the real Network.
-type SystemNetwork struct{}
-
-// InterfaceExists implements Network.
-func (SystemNetwork) InterfaceExists(name string) (bool, error) {
+// InterfaceExists reports whether the named interface is present.
+func (System) InterfaceExists(name string) (bool, error) {
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		return false, err
@@ -41,8 +35,8 @@ func (SystemNetwork) InterfaceExists(name string) (bool, error) {
 	return false, nil
 }
 
-// Address implements Network.
-func (SystemNetwork) Address(name string) (netip.Addr, bool) {
+// Address returns the IPv4 address of an interface that is up.
+func (System) Address(name string) (netip.Addr, bool) {
 	i, err := net.InterfaceByName(name)
 	if err != nil || i.Flags&net.FlagUp == 0 {
 		return netip.Addr{}, false
@@ -63,9 +57,9 @@ func (SystemNetwork) Address(name string) (netip.Addr, bool) {
 // "redirect-gateway def1" installs two /1 routes.
 var routeProbes = []string{"1.1.1.1:53", "198.51.100.1:53"}
 
-// RoutesFrom implements Network. Connecting a UDP socket makes the kernel choose
+// RoutesFrom reports whether outbound traffic would leave from addr. Connecting a UDP socket makes the kernel choose
 // a route and source address without sending any packet.
-func (SystemNetwork) RoutesFrom(addr netip.Addr) bool {
+func (System) RoutesFrom(addr netip.Addr) bool {
 	for _, probe := range routeProbes {
 		conn, err := net.Dial("udp4", probe)
 		if err != nil {
@@ -80,20 +74,43 @@ func (SystemNetwork) RoutesFrom(addr netip.Addr) bool {
 	return true
 }
 
-// PublicIP implements Network. Only the HTTP connection is bound to the
-// interface; the endpoint's name is resolved with the system's DNS settings.
-func (SystemNetwork) PublicIP(ctx context.Context, name string, addr netip.Addr, endpoint string) (netip.Addr, error) {
-	dialer := &net.Dialer{
-		LocalAddr: &net.TCPAddr{IP: addr.AsSlice()},
-		Control: func(_, _ string, raw syscall.RawConn) error {
-			var bindErr error
-			if err := raw.Control(func(fd uintptr) { bindErr = bindToDevice(fd, name) }); err != nil {
-				return err
-			}
-			return bindErr
-		},
+// PublicIP asks endpoint for the public address seen through an interface. The
+// HTTP connection is bound to the interface.
+func (n System) PublicIP(ctx context.Context, name string, addr netip.Addr, endpoint string) (netip.Addr, error) {
+	dialer := boundDialer(name)
+	dialer.LocalAddr = &net.TCPAddr{IP: addr.AsSlice()}
+	if n.DNS.IsValid() {
+		dialer.Resolver = n.resolver(name)
 	}
 	return fetchPublicIP(ctx, dialer, endpoint)
+}
+
+// probeName only has to resolve; its addresses are ignored.
+const probeName = "nordvpn.com."
+
+// Probe checks that the DNS server answers through an interface.
+func (n System) Probe(ctx context.Context, name string) error {
+	_, err := n.resolver(name).LookupNetIP(ctx, "ip4", probeName)
+	return err
+}
+
+func (n System) resolver(name string) *net.Resolver {
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, protocol, _ string) (net.Conn, error) {
+			return boundDialer(name).DialContext(ctx, protocol, netip.AddrPortFrom(n.DNS, 53).String())
+		},
+	}
+}
+
+func boundDialer(name string) *net.Dialer {
+	return &net.Dialer{Control: func(_, _ string, raw syscall.RawConn) error {
+		var bindErr error
+		if err := raw.Control(func(fd uintptr) { bindErr = bindToDevice(fd, name) }); err != nil {
+			return err
+		}
+		return bindErr
+	}}
 }
 
 func fetchPublicIP(ctx context.Context, dialer *net.Dialer, endpoint string) (netip.Addr, error) {

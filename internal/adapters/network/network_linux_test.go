@@ -1,4 +1,4 @@
-package openvpn
+package network
 
 import (
 	"context"
@@ -17,11 +17,11 @@ func TestPublicIPIsBoundToTheInterface(t *testing.T) {
 	defer server.Close()
 	local := netip.MustParseAddr("127.0.0.1")
 
-	ip, err := SystemNetwork{}.PublicIP(context.Background(), "lo", local, server.URL)
+	ip, err := System{}.PublicIP(context.Background(), "lo", local, server.URL)
 	if err != nil || ip.String() != "192.0.2.20" {
 		t.Errorf("through lo: %v, %v", ip, err)
 	}
-	if _, err := (SystemNetwork{}).PublicIP(context.Background(), "tun987", local, server.URL); err == nil {
+	if _, err := (System{}).PublicIP(context.Background(), "tun987", local, server.URL); err == nil {
 		t.Error("a missing interface must fail instead of using another route")
 	}
 }

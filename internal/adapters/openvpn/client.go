@@ -36,6 +36,18 @@ type Config struct {
 	PublicIPEndpoint string
 }
 
+// Network inspects the host's network state.
+type Network interface {
+	// InterfaceExists reports whether the named interface is present.
+	InterfaceExists(name string) (bool, error)
+	// Address returns the IPv4 address of an interface that is up.
+	Address(name string) (netip.Addr, bool)
+	// RoutesFrom reports whether outbound traffic would leave from addr.
+	RoutesFrom(addr netip.Addr) bool
+	// PublicIP asks endpoint for the public address seen through an interface.
+	PublicIP(ctx context.Context, name string, addr netip.Addr, endpoint string) (netip.Addr, error)
+}
+
 // Client implements ports.VPN with a single OpenVPN child.
 type Client struct {
 	cfg Config
