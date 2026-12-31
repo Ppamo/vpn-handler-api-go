@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Exchange a NordVPN access token for your WireGuard key.
+
+The token is asked for without being shown, sent only to NordVPN, and not saved.
+The key goes to secrets/wg_private_key, readable only by you.
+"""
+import base64
+import getpass
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+URL = "https://api.nordvpn.com/v1/users/services/credentials"
+OUTPUT = Path(__file__).resolve().parent / "secrets" / "wg_private_key"
+
+token = getpass.getpass("NordVPN access token: ").strip()
+auth = base64.b64encode(f"token:{token}".encode()).decode()
+request = urllib.request.Request(
+    URL, headers={"Authorization": f"Basic {auth}", "User-Agent": "curl/8"})
+try:
+    with urllib.request.urlopen(request, timeout=20) as response:
+        key = json.load(response).get("nordlynx_private_key", "")
+except urllib.error.HTTPError as error:
+    sys.exit(f"NordVPN refused the token (HTTP {error.code})")
+if not key:
+    sys.exit("NordVPN returned no WireGuard key for this account")
+
+descriptor = os.open(OUTPUT, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(descriptor, "w") as file:
+    file.write(key + "\n")
+print(f"Key saved to {OUTPUT}")

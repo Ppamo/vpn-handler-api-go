@@ -1,0 +1,134 @@
+#!/bin/sh
+# Runs two programs: nordvpn-api, which controls the WireGuard tunnel, and
+# sing-box, an HTTP + SOCKS5 proxy that can only use that tunnel. The firewall
+# goes up first and stays up, so without a tunnel there is no traffic.
+set -eu
+
+PROXY_PORT=${PROXY_PORT:-8888}
+PROXY_USER=${PROXY_USER:-proxy}
+LAN_SUBNET=${LAN_SUBNET:?set LAN_SUBNET, e.g. 192.168.1.0/24}
+API_PORT=8080
+VPN_PORT=51820
+STATE=/run/nord-proxy   # private memory-backed directory
+
+log() { echo "$(date -u +%FT%TZ) $*"; }
+die() { log "ERROR: $*"; exit 1; }
+
+lock_down() {
+  servers=$(awk '!/^#/ && NF == 3 { printf "%s%s", sep, $2; sep = ", " }' "$STATE/servers.txt")
+  [ -n "$servers" ] || die "the server list is empty: run ./refresh-servers"
+  nft -f - <<RULES
+table inet killswitch {
+  set vpn_servers { type ipv4_addr; elements = { $servers }; }
+
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+    iifname "eth0" ip saddr { $LAN_SUBNET } tcp dport { $PROXY_PORT, $API_PORT } accept
+  }
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+  }
+  chain output {
+    type filter hook output priority 0; policy drop;
+    # Docker's built-in DNS answers from outside this container, so it would leak.
+    ip daddr 127.0.0.11 drop
+    oifname "lo" accept
+    oifname "wg0" accept
+    oifname "eth0" ip daddr @vpn_servers udp dport $VPN_PORT accept
+    oifname "eth0" tcp sport { $PROXY_PORT, $API_PORT } ct direction reply ct state established accept
+  }
+}
+RULES
+}
+
+proxy_config() {
+  jq -n --arg user "$PROXY_USER" --rawfile password "$STATE/proxy_password" \
+        --argjson port "$PROXY_PORT" --arg dns "$(jq -r .wireguard_dns "$STATE/api.json")" '{
+    log: { level: "fatal" },  # other levels log the sites you visit
+    dns: {
+      servers: [{ type: "udp", tag: "vpn-dns", server: $dns, bind_interface: "wg0" }],
+      strategy: "ipv4_only"
+    },
+    inbounds: [{
+      type: "mixed", tag: "proxy", listen: "0.0.0.0", listen_port: $port,
+      users: [{ username: $user, password: ($password | rtrimstr("\n")) }]
+    }],
+    outbounds: [{ type: "direct", tag: "vpn", bind_interface: "wg0" }],
+    route: {
+      default_domain_resolver: "vpn-dns",
+      rules: [
+        { action: "resolve" },
+        { ip_is_private: true, action: "reject" }
+      ],
+      final: "vpn"
+    }
+  }'
+}
+
+# nordvpn-api stops sing-box whenever a tunnel goes away, which closes the
+# connections that went through it. This loop starts it again right away.
+keep_proxy_running() {
+  while true; do
+    printf '%s' "$CONFIG" | su-exec proxy sing-box run -c stdin || true
+    sleep 0.2
+  done
+}
+
+# Keeps the servers that have an OpenVPN profile in /nordvpn-servers. Only the file
+# names matter: the WireGuard keys come from /config/servers.txt.
+select_servers() {
+  [ -d /nordvpn-servers ] || return 0
+  find /nordvpn-servers -type f -name '*.nordvpn.com.*ovpn' \
+    | sed -E 's|.*/||; s/(\.nordvpn\.com)\..*/\1/' | sort -u > "$STATE/listed"
+  [ -s "$STATE/listed" ] || die "/nordvpn-servers has no NordVPN profiles"
+  awk 'NR == FNR { listed[$1]; next } $1 in listed' "$STATE/listed" /config/servers.txt \
+    > "$STATE/servers.txt"
+  log "using $(wc -l < "$STATE/servers.txt") of the $(wc -l < "$STATE/listed") listed servers"
+  awk 'NR == FNR { known[$1]; next } !($1 in known)' "$STATE/servers.txt" "$STATE/listed" \
+    | tr '\n' ' ' | sed 's/^\(.\)/not available at NordVPN: \1/; s/ $/\n/'
+}
+
+run() {
+  # nordvpn-api only trusts files that belong to root, so it gets private copies.
+  umask 077
+  for file in /config/servers.txt /config/api.json /run/secrets/wg_private_key \
+              /run/secrets/proxy_password /run/secrets/api_token; do
+    [ -s "$file" ] || die "$file is missing or empty"
+    cat "$file" > "$STATE/$(basename "$file")"
+  done
+
+  select_servers
+
+  GATEWAY=$(ip -4 route show default dev eth0 | awk '{print $3; exit}')
+  [ -n "$GATEWAY" ] || die "eth0 has no usable network"
+  lock_down
+  for subnet in $(echo "$LAN_SUBNET" | tr "," " "); do ip route replace "$subnet" via "$GATEWAY" dev eth0; done
+  CONFIG=$(proxy_config)
+  printf '%s' "$CONFIG" | sing-box check -c stdin || die "invalid proxy settings"
+
+  nordvpn-api --config "$STATE/api.json" &
+  api=$!
+  keep_proxy_running &
+  proxy=$!
+  stop() { kill "$proxy" "$api" 2>/dev/null || true; pkill -x sing-box || true; wait "$api" || true; exit 0; }
+  trap stop TERM INT
+  wait "$api" || true
+  die "nordvpn-api stopped unexpectedly"
+}
+
+# Healthy: the proxy runs and the tunnel is up, or was disconnected on purpose.
+healthy() {
+  pgrep -x sing-box >/dev/null || return 1
+  status=$(wget -qO- -T 5 --header "Authorization: Bearer $(cat "$STATE/api_token")" \
+    "http://127.0.0.1:$API_PORT/v1/status" | jq -r .status)
+  echo "$status"
+  [ "$status" = connected ] || [ "$status" = disconnected ]
+}
+
+case "${1:-run}" in
+  run) run ;;
+  healthy) healthy ;;
+  *) die "unknown command: $1" ;;
+esac

@@ -1,0 +1,9 @@
+# Secrets and settings of each machine
+.env
+secrets/*
+!secrets/.gitkeep
+
+# Downloaded from NordVPN
+config/servers.txt
+nordvpn-servers/*
+!nordvpn-servers/.gitkeep

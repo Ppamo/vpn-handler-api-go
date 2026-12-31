@@ -1,0 +1,52 @@
+services:
+  nord-proxy:
+    build:
+      context: .
+      additional_contexts:
+        app: ../..   # the controller: the root of this repository
+    image: nord-proxy:local
+    container_name: nord-proxy
+    init: true
+    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:?set it in .env}:8888:8888"
+      - "${BIND_ADDRESS:?set it in .env}:8080:8080"   # control API
+    environment:
+      PROXY_PORT: "8888"
+      PROXY_USER: proxy
+      LAN_SUBNET: ${LAN_SUBNET:?set it in .env}   # only these addresses may use the proxy and the API
+    volumes:
+      - ./config:/config:ro
+      # Only servers with a profile here are used. Without this line, all are.
+      - ./nordvpn-servers:/nordvpn-servers:ro
+    secrets:
+      - wg_private_key
+      - proxy_password
+      - api_token
+    read_only: true
+    tmpfs:
+      - /run/nord-proxy:mode=0700,size=4m
+    cap_drop: [ALL]
+    cap_add:
+      - NET_ADMIN      # tunnel, routes and firewall, inside the container only
+      - SETUID         # run the proxy as an unprivileged user
+      - SETGID
+      - KILL           # stop that proxy process when the tunnel changes
+      - DAC_OVERRIDE   # read the secret files, which only you can read
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    logging:
+      options:
+        max-size: 1m
+        max-file: "3"
+
+secrets:
+  wg_private_key:
+    file: ./secrets/wg_private_key
+  proxy_password:
+    file: ./secrets/proxy_password
+  api_token:
+    file: ./secrets/api_token

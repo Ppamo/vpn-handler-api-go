@@ -1,0 +1,5 @@
+#!/bin/bash
+# nord-proxy-health: exit 1 unless the nord-proxy container is healthy.
+state=$(/usr/bin/docker inspect -f '{{.State.Health.Status}}' nord-proxy 2>/dev/null)
+echo "nord-proxy: ${state:-missing}"
+[ "$state" = healthy ]

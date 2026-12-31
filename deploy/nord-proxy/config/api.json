@@ -1,0 +1,19 @@
+{
+  "listen": "0.0.0.0:8080",
+  "allow_non_loopback": true,
+  "vpn_type": "wireguard",
+  "interface": "wg0",
+  "wireguard_servers_file": "/run/nord-proxy/servers.txt",
+  "wireguard_private_key_file": "/run/nord-proxy/wg_private_key",
+  "wireguard_address": "10.5.0.2/32",
+  "wireguard_dns": "103.86.96.100",
+  "token_file": "/run/nord-proxy/api_token",
+  "tunnel_down_command": ["/usr/bin/pkill", "-x", "sing-box"],
+  "connection_timeout_seconds": 10,
+  "auto_connect_country": "us",
+  "allowed_countries": [],
+  "excluded_countries": [],
+  "verify_public_ip": true,
+  "public_ip_endpoint": "https://api.ipify.org",
+  "log_level": "info"
+}

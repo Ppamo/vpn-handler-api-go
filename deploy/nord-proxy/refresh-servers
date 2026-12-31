@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Update config/servers.txt with the WireGuard keys of all NordVPN servers.
+
+The container uses the ones that have a profile in nordvpn-servers. To limit the
+countries, set allowed_countries or excluded_countries in config/api.json. Restart
+the container to apply a change: docker compose restart
+"""
+import base64
+import ipaddress
+import json
+import re
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+URL = "https://api.nordvpn.com/v1/servers?" + urllib.parse.urlencode({
+    "limit": 20000,
+    "filters[servers_technologies][identifier]": "wireguard_udp",
+    "fields[servers.hostname]": "",
+    "fields[servers.station]": "",
+    "fields[servers.status]": "",
+    "fields[servers.technologies.identifier]": "",
+    "fields[servers.technologies.metadata]": "",
+})
+OUTPUT = Path(__file__).resolve().parent / "config" / "servers.txt"
+NAME = re.compile(r"[a-z]{2}(-[a-z0-9]+)*[0-9]*\.nordvpn\.com")
+
+
+def main():
+    request = urllib.request.Request(URL, headers={"User-Agent": "curl/8"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        servers = json.load(response)
+
+    lines = {}
+    for server in servers:
+        name = server["hostname"]
+        key = next((m["value"] for t in server["technologies"]
+                    if t["identifier"] == "wireguard_udp"
+                    for m in t["metadata"] if m["name"] == "public_key"), None)
+        if server["status"] != "online" or not key or not NAME.fullmatch(name):
+            continue
+        if len(base64.b64decode(key, validate=True)) != 32:
+            sys.exit(f"Bad public key for {name}")
+        lines[name] = f"{name} {ipaddress.IPv4Address(server['station'])} {key}\n"
+    if not lines:
+        sys.exit("NordVPN returned no WireGuard servers; list left unchanged")
+
+    OUTPUT.write_text("# name, address, public key\n" + "".join(lines[n] for n in sorted(lines)))
+    print(f"Saved {len(lines)} servers in {len({n[:2] for n in lines})} countries to {OUTPUT}")
+    print("Run 'docker compose restart' to use them.")
+
+
+main()
