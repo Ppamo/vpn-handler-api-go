@@ -15,6 +15,7 @@ services:
       PROXY_PORT: "8888"
       PROXY_USER: proxy
       LAN_SUBNET: ${LAN_SUBNET:?set it in .env}   # only these addresses may use the proxy and the API
+      MCP_ADDRESS: ${MCP_ADDRESS:?set it in .env}   # vpn-mcp, which may use the API only
     volumes:
       - ./config:/config:ro
       # Only servers with a profile here are used. Without this line, all are.
@@ -43,6 +44,43 @@ services:
         max-size: 1m
         max-file: "3"
 
+  vpn-mcp:
+    build: ../../mcp
+    image: vpn-mcp:local
+    container_name: vpn-mcp
+    init: true
+    restart: unless-stopped
+    user: "${SECRETS_UID:?set it in .env}:65534"   # the secret files are readable only by their owner
+    networks:
+      default:
+        ipv4_address: ${MCP_ADDRESS:?set it in .env}
+    ports:
+      # LAN_SUBNET does not limit this port: its token is what protects it.
+      - "${BIND_ADDRESS:?set it in .env}:8090:8090"
+    environment:
+      VPN_API_URL: http://nord-proxy:8080
+      VPN_API_TOKEN_FILE: /run/secrets/api_token
+      VPN_MCP_TRANSPORT: http
+      VPN_MCP_LISTEN: 0.0.0.0:8090
+      VPN_MCP_TOKEN_FILE: /run/secrets/mcp_token
+    secrets:
+      - api_token
+      - mcp_token
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      options:
+        max-size: 1m
+        max-file: "3"
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${NETWORK_SUBNET:?set it in .env}
+
 secrets:
   wg_private_key:
     file: ./secrets/wg_private_key
@@ -50,3 +88,5 @@ secrets:
     file: ./secrets/proxy_password
   api_token:
     file: ./secrets/api_token
+  mcp_token:
+    file: ./secrets/mcp_token

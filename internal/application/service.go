@@ -51,10 +51,12 @@ func (s *Service) begin() error {
 	if s.base.Err() != nil {
 		return domain.ErrShuttingDown
 	}
+	// The slot and the abort handle are read in one step: see beginAutomatic.
+	s.mu.Lock()
 	if s.mutation.TryLock() {
+		s.mu.Unlock()
 		return nil
 	}
-	s.mu.Lock()
 	abort := s.keep.abort
 	s.keep.abort = nil // a second caller must not wait as well
 	s.mu.Unlock()

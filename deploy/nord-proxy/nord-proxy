@@ -7,12 +7,27 @@ set -eu
 PROXY_PORT=${PROXY_PORT:-8888}
 PROXY_USER=${PROXY_USER:-proxy}
 LAN_SUBNET=${LAN_SUBNET:?set LAN_SUBNET, e.g. 192.168.1.0/24}
+MCP_ADDRESS=${MCP_ADDRESS:-}   # one more address that may use the API, but not the proxy
 API_PORT=8080
 VPN_PORT=51820
 STATE=/run/nord-proxy   # private memory-backed directory
 
 log() { echo "$(date -u +%FT%TZ) $*"; }
 die() { log "ERROR: $*"; exit 1; }
+
+# The firewall rule for MCP_ADDRESS, or nothing without that setting.
+mcp_rule() {
+  [ -n "$MCP_ADDRESS" ] || return 0
+  echo "iifname \"eth0\" ip saddr $MCP_ADDRESS tcp dport $API_PORT accept"
+}
+
+# One plain address. Connections of other containers can arrive from the gateway, so
+# allowing that one would let them all in.
+check_mcp_address() {
+  [ -n "$MCP_ADDRESS" ] || return 0
+  echo "$MCP_ADDRESS" | grep -Eqx '([0-9]{1,3}\.){3}[0-9]{1,3}' || die "MCP_ADDRESS must be one IPv4 address"
+  [ "$MCP_ADDRESS" != "$GATEWAY" ] || die "MCP_ADDRESS must not be the gateway of the network"
+}
 
 lock_down() {
   servers=$(awk '!/^#/ && NF == 3 { printf "%s%s", sep, $2; sep = ", " }' "$STATE/servers.txt")
@@ -26,6 +41,7 @@ table inet killswitch {
     iifname "lo" accept
     ct state established,related accept
     iifname "eth0" ip saddr { $LAN_SUBNET } tcp dport { $PROXY_PORT, $API_PORT } accept
+    $(mcp_rule)
   }
   chain forward {
     type filter hook forward priority 0; policy drop;
@@ -103,6 +119,7 @@ run() {
 
   GATEWAY=$(ip -4 route show default dev eth0 | awk '{print $3; exit}')
   [ -n "$GATEWAY" ] || die "eth0 has no usable network"
+  check_mcp_address
   lock_down
   for subnet in $(echo "$LAN_SUBNET" | tr "," " "); do ip route replace "$subnet" via "$GATEWAY" dev eth0; done
   CONFIG=$(proxy_config)

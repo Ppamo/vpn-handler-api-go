@@ -45,22 +45,14 @@ func (s *Service) KeepConnected(country string) {
 
 // restore connects again if there should be a tunnel and there is none.
 func (s *Service) restore() error {
-	if err := s.begin(); err != nil {
-		return err
-	}
-	defer s.mutation.Unlock()
-
 	ctx, cancel := context.WithCancel(s.base)
 	defer cancel()
-	s.mu.Lock()
-	country, last := s.keep.country, s.keep.lastServer
-	s.keep.abort = cancel
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		s.keep.abort = nil
-		s.mu.Unlock()
-	}()
+	country, last, err := s.beginAutomatic(cancel)
+	if err != nil {
+		return err
+	}
+	defer s.endAutomatic()
+
 	current, err := s.vpn.Status(context.Background())
 	if err != nil {
 		return err
@@ -81,4 +73,28 @@ func (s *Service) restore() error {
 	}
 	_, err = s.replace(ctx, server, "")
 	return err
+}
+
+// beginAutomatic claims the mutation slot for an automatic attempt and, in the
+// same step, publishes how to abort it. A caller that finds the slot taken can
+// therefore always tell an automatic attempt from the change of another caller.
+func (s *Service) beginAutomatic(abort context.CancelFunc) (country, last string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.base.Err() != nil {
+		return "", "", domain.ErrShuttingDown
+	}
+	if !s.mutation.TryLock() {
+		return "", "", domain.ErrBusy
+	}
+	s.keep.abort = abort
+	return s.keep.country, s.keep.lastServer, nil
+}
+
+// endAutomatic releases the slot together with its abort handle.
+func (s *Service) endAutomatic() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keep.abort = nil
+	s.mutation.Unlock()
 }

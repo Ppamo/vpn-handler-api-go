@@ -131,3 +131,39 @@ func TestNothingReconnectsByDefault(t *testing.T) {
 		}
 	})
 }
+
+// An automatic attempt holds the change slot for a moment every second, also when
+// there is nothing to do. A request that arrives then must wait for it, not fail.
+func TestAutomaticAttemptsNeverRefuseCallers(t *testing.T) {
+	s, _ := newService()
+	s.keep.enabled, s.keep.country = true, "de"
+	if _, err := s.ConnectCountry("de"); err != nil {
+		t.Fatal(err)
+	}
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = s.restore()
+			}
+		}
+	}()
+	refused := 0
+	for range 20000 {
+		if _, err := s.Reconnect(); errors.Is(err, domain.ErrBusy) {
+			refused++
+		} else if err != nil {
+			t.Errorf("unexpected error: %v", err)
+			break
+		}
+	}
+	close(stop)
+	<-stopped
+	if refused > 0 {
+		t.Errorf("%d requests were refused although no other request was running", refused)
+	}
+}

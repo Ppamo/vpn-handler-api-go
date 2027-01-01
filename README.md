@@ -175,6 +175,7 @@ curl -sS -X POST -H "Authorization: Bearer $TOKEN" -d '{"exclude":["us"]}' http:
 | `internal/adapters/network` | Interface, route, DNS and public IP checks |
 | `internal/adapters/filesystem` | Trusted files and the profile inventory |
 | `internal/testsupport` | Fakes for tests |
+| [`mcp`](mcp/README.md) | MCP server that controls this API: a Go module of its own |
 
 ## Verification on the Pi
 
